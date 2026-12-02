@@ -24,6 +24,33 @@ BACKUP_MAX_INFLIGHT = _int("PROXY_BACKUP_MAX_INFLIGHT", 2)
 # 单次回源 HTTP 超时（秒），给得比总时限略宽，真正的时限由 deadline 控制
 UPSTREAM_HTTP_TIMEOUT = _float("PROXY_UPSTREAM_HTTP_TIMEOUT", 10.0)
 
+# ---- 心跳传播探测（POST /probe）----
+
+# 预留测试设备：探测轮次只为该设备发带递增序号的心跳
+PROBE_DEVICE_ID = os.getenv("PROBE_DEVICE_ID", "dev-probe")
+
+# 探测 API 未显式给观察时限时的默认值（秒）
+PROBE_OBSERVATION_TIMEOUT = _float("PROBE_OBSERVATION_TIMEOUT", 5.0)
+
+# 观察时限允许的上下限（秒），防止误传超大值长时间占用
+PROBE_MIN_OBSERVATION_TIMEOUT = _float("PROBE_MIN_OBSERVATION_TIMEOUT", 0.05)
+PROBE_MAX_OBSERVATION_TIMEOUT = _float("PROBE_MAX_OBSERVATION_TIMEOUT", 30.0)
+
+# 回读轮询间隔（秒）
+PROBE_POLL_INTERVAL = _float("PROBE_POLL_INTERVAL", 0.1)
+
+# 单次回读 HTTP 请求超时（秒）；实际还会受该路剩余时限约束
+PROBE_READ_HTTP_TIMEOUT = _float("PROBE_READ_HTTP_TIMEOUT", 2.0)
+
+# 心跳 POST 到镜像的 HTTP 超时（秒）
+PROBE_HEARTBEAT_HTTP_TIMEOUT = _float("PROBE_HEARTBEAT_HTTP_TIMEOUT", 5.0)
+
+# 序号起始值（进程内单调递增；每次代理重启从该值开始）
+PROBE_SEQ_START = _int("PROBE_SEQ_START", 1)
+
+# 最近探测轮次在内存中的保留条数
+PROBE_ROUNDS_MAX = _int("PROBE_ROUNDS_MAX", 50)
+
 PRIMARY_URL = os.getenv("PRIMARY_URL", "http://primary:8000")
 BACKUP_URL = os.getenv("BACKUP_URL", "http://backup:8000")
 

@@ -1,6 +1,6 @@
 """厂区值班屏代理：按设备号查在线状态和最近心跳。
 
-策略（两路共用从接单起算的时限）：
+正式查询策略（两路共用从接单起算的时限）：
 1. 收到 GET 先查主镜像；
 2. 主路报错，或超过设定等待时间还没"收完完整可解析的 200 JSON"时，
    有名额就向备镜像补发一次；
@@ -9,20 +9,31 @@
 4. 到总时限仍无完整结果则返回 504 超时；
 5. 备路有全局在途上限，名额在本地回源结束（成功/失败/取消）后才释放，
    即使客户端已通过主路拿到结果；名额用完时主路照常工作。
+
+心跳传播探测（POST /probe）：为预留测试设备发递增序号心跳，并发回读
+主/备两台镜像，分别度量"心跳发出 -> 镜像查询接口首次出现本序号"的耗时；
+支持重叠轮次、同镜像回读每轮至多一笔的闸门、被更大序号覆盖、单侧超时。
+详见 proxy/probe.py 与 README。
 """
 from __future__ import annotations
 
 import asyncio
 import json
+import re
 from contextlib import asynccontextmanager
 from typing import Any
 
 import httpx
-from fastapi import FastAPI, Request
+from fastapi import Body, FastAPI, Request
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel
 
 from . import config
 from .limiter import BackupSlotLimiter
+from .probe import ProbeManager
+
+# 预留测试设备号白名单（探测 body/query 里的 device_id 只允许安全字符）
+_DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$")
 
 
 @asynccontextmanager
@@ -43,9 +54,22 @@ app = FastAPI(title="device-status-proxy", lifespan=lifespan)
 # 进程级全局备路在途名额
 backup_limiter = BackupSlotLimiter(config.BACKUP_MAX_INFLIGHT)
 
+# 心跳传播探测管理器（递增序号 + 每镜像一笔回读闸门 + 轮次留痕）
+probe_manager = ProbeManager()
+
 # 演示/自测用：记录每次请求的调度轨迹
 traces: list[dict[str, Any]] = []
 TRACES_MAX = 50
+
+
+class ProbeRequestBody(BaseModel):
+    """POST /probe 的 JSON 请求体；所有字段均可由同名 query 参数覆盖。"""
+
+    observation_timeout: float | None = None
+    device_id: str | None = None
+    sync_delay: float | None = None
+    primary_sync_delay: float | None = None
+    backup_sync_delay: float | None = None
 
 
 class UpstreamFailure(Exception):
@@ -104,12 +128,127 @@ def _record(trace: dict[str, Any]) -> None:
 
 @app.get("/health")
 async def health() -> dict:
-    return {"ok": True, "backup_limiter": backup_limiter.stats()}
+    return {
+        "ok": True,
+        "backup_limiter": backup_limiter.stats(),
+        "probe": probe_manager.status(),
+    }
 
 
 @app.get("/_internal/traces")
 async def get_traces() -> dict:
     return {"traces": traces, "limiter": backup_limiter.stats()}
+
+
+@app.get("/probe/status")
+async def probe_status() -> dict:
+    """探测子系统实时状态：当前序号、活动轮次、两台镜像的回读闸门。"""
+    return probe_manager.status()
+
+
+@app.get("/_internal/probes")
+async def get_probes() -> dict:
+    """最近探测轮次的完整判定记录（最新在前）。"""
+    return {"rounds": probe_manager.history(), "status": probe_manager.status()}
+
+
+def _resolve_number(
+    request: Request,
+    key: str,
+    body_value: float | None,
+    default: float,
+) -> tuple[float | None, str | None]:
+    """query 参数优先于 JSON body，缺省用 default；返回 (值, 错误)。"""
+    raw = request.query_params.get(key)
+    if raw is not None:
+        try:
+            return float(raw), None
+        except ValueError:
+            return None, f"query 参数 {key} 必须是数字，收到 {raw!r}"
+    if body_value is not None:
+        return body_value, None
+    return default, None
+
+
+@app.post("/probe")
+async def create_probe(
+    request: Request,
+    body: ProbeRequestBody | None = Body(default=None),
+):
+    """发起一轮心跳传播探测（可与上一轮重叠）。
+
+    请求体或 query 可给：
+      observation_timeout  观察时限（秒），从每路心跳发出起算，默认
+                           PROBE_OBSERVATION_TIMEOUT；
+      device_id            预留测试设备，默认 PROBE_DEVICE_ID=dev-probe；
+      sync_delay           两路镜像心跳同步延迟的单次覆盖（秒）；
+      primary_sync_delay / backup_sync_delay
+                           分别只调慢主 / 备镜像的心跳同步（覆盖镜像环境基线）。
+
+    响应 200，body.paths.primary / paths.backup 各自给出判定：
+    measured（含 elapsed_ms）/ overwritten（被更大序号覆盖）/
+    timeout（该路超时）/ error（心跳发送失败）；一路超时不影响另一路结果。
+    """
+    body = body or ProbeRequestBody()
+
+    obs, err = _resolve_number(
+        request, "observation_timeout", body.observation_timeout,
+        config.PROBE_OBSERVATION_TIMEOUT)
+    if err is not None:
+        return JSONResponse(status_code=400, content={"error": err})
+    assert obs is not None
+    if obs < config.PROBE_MIN_OBSERVATION_TIMEOUT \
+            or obs > config.PROBE_MAX_OBSERVATION_TIMEOUT:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "error": (
+                    f"observation_timeout 必须在 "
+                    f"[{config.PROBE_MIN_OBSERVATION_TIMEOUT}, "
+                    f"{config.PROBE_MAX_OBSERVATION_TIMEOUT}] 秒之间，"
+                    f"收到 {obs}"),
+            },
+        )
+
+    device_id = request.query_params.get("device_id") or body.device_id \
+        or config.PROBE_DEVICE_ID
+    if not _DEVICE_ID_RE.match(device_id):
+        return JSONResponse(
+            status_code=400,
+            content={"error": (
+                "device_id 只允许 1-64 位字母数字及 _.:-，且以字母数字开头"),
+                "device_id": device_id},
+        )
+
+    delays: dict[str, float | None] = {}
+    for key in ("sync_delay", "primary_sync_delay", "backup_sync_delay"):
+        val, derr = _resolve_number(request, key, getattr(body, key), None)
+        if derr is not None:
+            return JSONResponse(status_code=400, content={"error": derr})
+        if val is not None and (val < 0 or val > 60):
+            return JSONResponse(
+                status_code=400,
+                content={"error": f"{key} 必须在 [0, 60] 秒之间，收到 {val}"},
+            )
+        delays[key] = val
+
+    report = await probe_manager.run_round(
+        request.app.state.http_client,
+        observation_timeout=obs,
+        device_id=device_id,
+        sync_delay=delays["sync_delay"],
+        primary_sync_delay=delays["primary_sync_delay"],
+        backup_sync_delay=delays["backup_sync_delay"],
+    )
+
+    headers = {
+        "X-Probe-Round": report["round_id"],
+        "X-Probe-Seq": str(report["seq"]),
+        "X-Proxy-Elapsed-Ms": str(report["elapsed_ms"]),
+    }
+    for role in ("primary", "backup"):
+        headers[f"X-Probe-{role.title()}-Verdict"] = report["paths"][role]["verdict"]
+    return JSONResponse(content=report, headers=headers)
 
 
 @app.get("/devices/{device_id}")

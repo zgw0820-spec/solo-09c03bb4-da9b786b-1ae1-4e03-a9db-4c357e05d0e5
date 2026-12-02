@@ -6,6 +6,9 @@ services:
     environment:
       MIRROR_ROLE: primary
       SERVICE_NAME: primary-mirror
+      # 主镜像心跳同步管道的默认延迟（秒）：探测心跳未带 sync_delay 参数时生效。
+      # 调大它即可单独拖慢主镜像的心跳可见速度。
+      HEARTBEAT_SYNC_DELAY: "0.2"
     ports:
       - "8001:8000"
     healthcheck:
@@ -21,6 +24,10 @@ services:
     environment:
       MIRROR_ROLE: backup
       SERVICE_NAME: backup-mirror
+      # 备镜像心跳同步默认更慢（3.5s）：配合代理默认观察时限 2.5s，
+      # 直接 POST /probe 即可看到"主路测得、备路超时"的单侧超时。
+      # 调小/调大可分别控制备镜像同步慢度。
+      HEARTBEAT_SYNC_DELAY: "3.5"
     ports:
       - "8002:8000"
     healthcheck:
@@ -47,5 +54,12 @@ services:
       PROXY_PRIMARY_WAIT: "1.0"
       # 备路全局在途上限
       PROXY_BACKUP_MAX_INFLIGHT: "2"
+      # ---- 心跳传播探测 POST /probe ----
+      # 预留测试设备号
+      PROBE_DEVICE_ID: "dev-probe"
+      # 探测未给 observation_timeout 时的默认观察时限（秒）
+      PROBE_OBSERVATION_TIMEOUT: "2.5"
+      # 回读轮询间隔（秒）
+      PROBE_POLL_INTERVAL: "0.1"
     ports:
       - "8080:8080"
